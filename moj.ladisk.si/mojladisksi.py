@@ -1,12 +1,16 @@
+import copy
 import numpy as np
 import os
 import json
+import threading
+import types
 from sys import getsizeof
 import requests
 
 ALLOWED_TYPES = ['str', 'int', 'float', 'ndarray', 'tuple', 'list', 'dict']
 MAX_LEN = 15
 MAX_SIZE = 10e3 #bit
+CALL_TIMEOUT = 30  # s, maximum time for calling the student's function
 
 int_type_names = [dtype.__name__ for dtype in np.signedinteger.__subclasses__() + np.unsignedinteger.__subclasses__()] + ['int']
 float_type_names = [dtype.__name__ for dtype in np.floating.__subclasses__()] + ['float', 'Float', 'Zero']
@@ -24,9 +28,14 @@ def pripravi_resitev(answer):
     return json.loads(json.dumps(_pripravi_resitev(answer), default=data_to_json))
 
 
-def _pripravi_resitev(answer):
+def _pripravi_resitev(answer, call_function=True):
     """
     Prepares the solution before it goes through JSON (see `pripravi_resitev`).
+    The answer can also be a function (def or lambda): `function` is called without
+    arguments, `[function, arguments]` or `(function, arguments)` is called as
+    `function(*arguments)` (an argument that is not a tuple is a single argument). The result
+    of the call is prepared as if the student had submitted it directly. A function returned
+    by the call is not called again (`call_function=False`); a type error is reported instead.
     The naming of the keys is important when checking the answers - it should not be changed!
     The result is: tip                (all)
                    vrednost           (NOT ndarray)
@@ -40,6 +49,11 @@ def _pripravi_resitev(answer):
     out = dict()
 
     type_name = type(answer).__name__
+
+    # Only a list/tuple of length 2 with a function in the first place; it would otherwise fail in JSON.
+    if (call_function and type_name in ['list', 'tuple'] and len(answer) == 2
+            and isinstance(answer[0], types.FunctionType)):
+        return _pripravi_resitev(_call_function(answer[0], answer[1]), False)
 
     if type_name in int_type_names:
         out['tip'] = 'int'
@@ -70,8 +84,62 @@ def _pripravi_resitev(answer):
         out.update(prepare_ndarray(answer))
         return out
 
+    elif call_function and isinstance(answer, types.FunctionType):
+        return _pripravi_resitev(_call_function(answer, ()), False)
+
     else:
         raise Exception('Error: result of type \'{0:s}\' does not match the expected types: {1:s}!'.format(type_name, allowed_types))
+
+
+
+def _describe_arguments(arguments):
+    """Short description of the arguments for the error message (type, and shape for arrays)."""
+    descriptions = []
+    for a in arguments:
+        if isinstance(a, np.ndarray):
+            descriptions.append(f'ndarray{a.shape}')
+        else:
+            descriptions.append(type(a).__name__)
+    return '(' + ', '.join(descriptions) + ')'
+
+
+def _call_function(function, arguments):
+    """
+    Calls the student's function on a copy of the arguments and returns the result.
+
+    The call runs in a daemon thread, which we wait for at most `CALL_TIMEOUT` seconds. All
+    error messages say that the answer was NOT submitted and that the attempt was not used
+    (`poslji` calls `pripravi_resitev` before the POST to the server).
+    """
+    name = getattr(function, '__name__', repr(function))
+    not_sent = 'The answer was NOT submitted and the attempt was not used.'
+    if not isinstance(arguments, tuple):
+        arguments = (arguments,)
+    arguments = copy.deepcopy(arguments)
+    description = _describe_arguments(arguments)
+    state = {}
+
+    def run():
+        try:
+            state['result'] = function(*arguments)
+        except BaseException as e:
+            state['error'] = e
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=CALL_TIMEOUT)
+    if thread.is_alive():
+        raise Exception(f'Error: function \'{name}\' did not return within {CALL_TIMEOUT} s, '
+                        f'it probably has an infinite loop. The function may still be running in the background, '
+                        f'so restart the kernel. {not_sent}')
+    if 'error' in state:
+        e = state['error']
+        raise Exception(f'Error: calling function \'{name}\' with arguments {description} '
+                        f'failed: {type(e).__name__}: {e}. {not_sent}') from e
+    if state['result'] is None:
+        raise Exception(f'Error: function \'{name}\' returned nothing (None); '
+                        f'is a return statement missing? {not_sent}')
+    return state['result']
 
 
 def prepare_ndarray(array, MAX_LEN=15):
